@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Print & Present</title>
+<style>
+  :root { --bg:#fff; --fg:#111; --muted:#666; --accent:#0a58ca; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111; --fg:#f5f5f5; --muted:#aaa; --accent:#6ea8fe; } }
+  * { box-sizing:border-box; }
+  body { background:var(--bg); color:var(--fg); font:22px/1.5 system-ui,sans-serif; max-width:40rem; margin:1.5rem auto; padding:0 1rem 4rem; }
+  h2 { margin:1.8rem 0 .3rem; }
+  .row { display:flex; gap:.5rem; align-items:stretch; }
+  .row a { flex:1; }
+  a.file { display:block; padding:1rem; margin:.5rem 0; border:2px solid var(--fg); border-radius:10px; color:var(--fg); text-decoration:none; word-break:break-word; }
+  a.file:active { background:var(--fg); color:var(--bg); }
+  .del { margin:.5rem 0; padding:0 1rem; border:2px solid var(--muted); border-radius:10px; background:none; color:var(--muted); font-size:1em; }
+  .drop { margin:.6rem 0; padding:1.1rem; border:2px dashed var(--accent); border-radius:10px; color:var(--accent); text-align:center; cursor:pointer; font-size:.85em; }
+  .drop.over { background:color-mix(in srgb, var(--accent) 15%, transparent); }
+  .note { color:var(--muted); font-size:.75em; }
+  #setup { font-size:.7em; margin-top:2.5rem; color:var(--muted); }
+  #setup a { color:var(--muted); cursor:pointer; text-decoration:underline; }
+</style>
+</head>
+<body>
+<h2>Print</h2>
+<div id="list-docs" class="note">Loading…</div>
+<div class="drop" data-folder="docs">+ Drop or tap to add documents</div>
+
+<h2>Present</h2>
+<div id="list-slides" class="note">Loading…</div>
+<div class="drop" data-folder="slides">+ Drop or tap to add slides</div>
+
+<div id="status" class="note"></div>
+<div id="setup"><a id="tok">Set / change upload token</a></div>
+<input type="file" id="picker" multiple hidden>
+
+<script>
+const OWNER = "111506025", REPO = "ahh", BRANCH = "main";
+const API = `https://api.github.com/repos/${OWNER}/${REPO}/contents/`;
+const $ = s => document.querySelector(s);
+const status = t => $("#status").textContent = t;
+const token = () => { try { return localStorage.getItem("ahh_token") || ""; } catch { return ""; } };
+const hdr = () => ({ Accept: "application/vnd.github+json", ...(token() ? { Authorization: "Bearer " + token() } : {}) });
+
+async function load(folder) {
+  const box = $("#list-" + folder);
+  try {
+    const r = await fetch(`${API}${folder}?ref=${BRANCH}&t=${Date.now()}`, { headers: hdr() });
+    if (r.status === 404) { box.textContent = "Nothing here yet."; return; }
+    if (!r.ok) throw new Error(r.status);
+    const files = (await r.json()).filter(f => f.type === "file" && !f.name.startsWith("."));
+    if (!files.length) { box.textContent = "Nothing here yet."; return; }
+    files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    box.className = ""; box.innerHTML = "";
+    for (const f of files) {
+      const row = document.createElement("div"); row.className = "row";
+      const a = document.createElement("a"); a.className = "file";
+      a.href = f.path.split("/").map(encodeURIComponent).join("/");
+      a.textContent = f.name.replace(/\.[^.]+$/, "");
+      const d = document.createElement("button"); d.className = "del"; d.textContent = "✕"; d.title = "Delete";
+      d.onclick = () => remove(folder, f);
+      row.append(a, d); box.append(row);
+    }
+  } catch (e) { box.textContent = "Couldn't load list. Try again in a bit."; }
+}
+
+const b64 = file => new Promise((res, rej) => {
+  const r = new FileReader();
+  r.onload = () => res(r.result.split(",")[1]);
+  r.onerror = rej; r.readAsDataURL(file);
+});
+
+async function upload(folder, files) {
+  if (!token()) { setToken(); if (!token()) return; }
+  for (const file of files) {
+    status(`Uploading ${file.name}…`);
+    try {
+      const path = `${folder}/${file.name}`;
+      const url = API + path.split("/").map(encodeURIComponent).join("/");
+      let sha;
+      const ex = await fetch(`${url}?ref=${BRANCH}`, { headers: hdr() });
+      if (ex.ok) sha = (await ex.json()).sha;
+      const r = await fetch(url, {
+        method: "PUT", headers: hdr(),
+        body: JSON.stringify({ message: `Add ${file.name}`, content: await b64(file), branch: BRANCH, ...(sha ? { sha } : {}) })
+      });
+      if (!r.ok) throw new Error((await r.json()).message || r.status);
+    } catch (e) { status(`Failed: ${file.name} (${e.message})`); return; }
+  }
+  status("Uploaded. The site takes ~1 min to update; the list is live now.");
+  load(folder);
+}
+
+async function remove(folder, f) {
+  if (!token()) { setToken(); if (!token()) return; }
+  if (!confirm(`Delete ${f.name}?`)) return;
+  const r = await fetch(API + f.path.split("/").map(encodeURIComponent).join("/"), {
+    method: "DELETE", headers: hdr(),
+    body: JSON.stringify({ message: `Delete ${f.name}`, sha: f.sha, branch: BRANCH })
+  });
+  status(r.ok ? "Deleted." : "Delete failed.");
+  load(folder);
+}
+
+function setToken() {
+  const t = prompt("Paste your GitHub fine-grained token (this repo only, Contents: read & write). It's stored only in this browser.", token());
+  if (t !== null) { try { localStorage.setItem("ahh_token", t.trim()); } catch {} }
+}
+$("#tok").onclick = setToken;
+
+let target = "docs";
+document.querySelectorAll(".drop").forEach(z => {
+  z.onclick = () => { target = z.dataset.folder; $("#picker").click(); };
+  z.ondragover = e => { e.preventDefault(); z.classList.add("over"); };
+  z.ondragleave = () => z.classList.remove("over");
+  z.ondrop = e => { e.preventDefault(); z.classList.remove("over"); upload(z.dataset.folder, [...e.dataTransfer.files]); };
+});
+$("#picker").onchange = e => { upload(target, [...e.target.files]); e.target.value = ""; };
+
+load("docs"); load("slides");
+</script>
+</body>
+</html>
