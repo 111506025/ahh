@@ -18,7 +18,13 @@
   .del { margin:.5rem 0; padding:0 1rem; border:2px solid var(--muted); border-radius:10px; background:none; color:var(--muted); font-size:1em; }
   .drop { margin:.6rem 0; padding:1.1rem; border:2px dashed var(--accent); border-radius:10px; color:var(--accent); text-align:center; cursor:pointer; font-size:.85em; }
   .drop.over { background:color-mix(in srgb, var(--accent) 15%, transparent); }
+  .add { display:flex; flex-wrap:wrap; gap:.5rem; margin:.6rem 0; }
+  .add input { flex:1 1 100%; padding:.7rem; font:inherit; font-size:.8em; border:2px solid var(--muted); border-radius:10px; background:var(--bg); color:var(--fg); }
+  .add button { flex:1; padding:.7rem; font:inherit; font-size:.8em; border:2px solid var(--accent); border-radius:10px; background:none; color:var(--accent); }
   .note { color:var(--muted); font-size:.75em; }
+  .edit-only { display:none; }
+  body.edit .edit-only { display:flex; }
+  body.edit .drop.edit-only { display:block; }
   #setup { font-size:.7em; margin-top:2.5rem; color:var(--muted); }
   #setup a { color:var(--muted); cursor:pointer; text-decoration:underline; }
 </style>
@@ -26,14 +32,22 @@
 <body>
 <h2>Print</h2>
 <div id="list-docs" class="note">Loading…</div>
-<div class="drop" data-folder="docs">+ Drop or tap to add documents</div>
+<div class="drop edit-only" data-folder="docs">+ Drop or tap to add documents</div>
 
 <h2>Present</h2>
 <div id="list-slides" class="note">Loading…</div>
-<div class="drop" data-folder="slides">+ Drop or tap to add slides</div>
+<div class="drop edit-only" data-folder="slides">+ Drop or tap to add slides</div>
+
+<h2>Links</h2>
+<div id="list-links" class="note">Loading…</div>
+<div class="add edit-only">
+  <input id="link-url" type="url" placeholder="Paste link (Canva, Slides, etc.)" inputmode="url">
+  <input id="link-name" type="text" placeholder="Name (optional)">
+  <button id="link-add">Save link</button>
+</div>
 
 <div id="status" class="note"></div>
-<div id="setup"><a id="tok">Set / change upload token</a></div>
+<div id="setup"><a id="tok">Edit mode (needs token)</a> · <a id="off">Lock</a></div>
 <input type="file" id="picker" multiple hidden>
 
 <script>
@@ -43,27 +57,40 @@ const $ = s => document.querySelector(s);
 const status = t => $("#status").textContent = t;
 const token = () => { try { return localStorage.getItem("ahh_token") || ""; } catch { return ""; } };
 const hdr = () => ({ Accept: "application/vnd.github+json", ...(token() ? { Authorization: "Bearer " + token() } : {}) });
+const enc = p => p.split("/").map(encodeURIComponent).join("/");
+const refreshMode = () => document.body.classList.toggle("edit", !!token());
 
+function needToken() {
+  if (token()) return true;
+  setToken();
+  return !!token();
+}
+
+// ---------- files ----------
 async function load(folder) {
   const box = $("#list-" + folder);
   try {
     const r = await fetch(`${API}${folder}?ref=${BRANCH}&t=${Date.now()}`, { headers: hdr() });
-    if (r.status === 404) { box.textContent = "Nothing here yet."; return; }
+    if (r.status === 404) { box.className = "note"; box.textContent = "Nothing here yet."; return; }
     if (!r.ok) throw new Error(r.status);
     const files = (await r.json()).filter(f => f.type === "file" && !f.name.startsWith("."));
-    if (!files.length) { box.textContent = "Nothing here yet."; return; }
+    if (!files.length) { box.className = "note"; box.textContent = "Nothing here yet."; return; }
     files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
     box.className = ""; box.innerHTML = "";
     for (const f of files) {
       const row = document.createElement("div"); row.className = "row";
       const a = document.createElement("a"); a.className = "file";
-      a.href = f.path.split("/").map(encodeURIComponent).join("/");
+      a.href = enc(f.path);
       a.textContent = f.name.replace(/\.[^.]+$/, "");
-      const d = document.createElement("button"); d.className = "del"; d.textContent = "✕"; d.title = "Delete";
-      d.onclick = () => remove(folder, f);
-      row.append(a, d); box.append(row);
+      row.append(a);
+      if (token()) {
+        const d = document.createElement("button"); d.className = "del"; d.textContent = "✕"; d.title = "Delete";
+        d.onclick = () => remove(folder, f);
+        row.append(d);
+      }
+      box.append(row);
     }
-  } catch (e) { box.textContent = "Couldn't load list. Try again in a bit."; }
+  } catch (e) { box.className = "note"; box.textContent = "Couldn't load list. Try again in a bit."; }
 }
 
 const b64 = file => new Promise((res, rej) => {
@@ -73,15 +100,17 @@ const b64 = file => new Promise((res, rej) => {
 });
 
 async function upload(folder, files) {
-  if (!token()) { setToken(); if (!token()) return; }
+  if (!needToken()) return;
   for (const file of files) {
     status(`Uploading ${file.name}…`);
     try {
-      const path = `${folder}/${file.name}`;
-      const url = API + path.split("/").map(encodeURIComponent).join("/");
+      const url = API + enc(`${folder}/${file.name}`);
       let sha;
       const ex = await fetch(`${url}?ref=${BRANCH}`, { headers: hdr() });
-      if (ex.ok) sha = (await ex.json()).sha;
+      if (ex.ok) {
+        if (!confirm(`${file.name} already exists. Replace it?`)) { status("Skipped."); continue; }
+        sha = (await ex.json()).sha;
+      }
       const r = await fetch(url, {
         method: "PUT", headers: hdr(),
         body: JSON.stringify({ message: `Add ${file.name}`, content: await b64(file), branch: BRANCH, ...(sha ? { sha } : {}) })
@@ -94,21 +123,101 @@ async function upload(folder, files) {
 }
 
 async function remove(folder, f) {
-  if (!token()) { setToken(); if (!token()) return; }
+  if (!needToken()) return;
   if (!confirm(`Delete ${f.name}?`)) return;
-  const r = await fetch(API + f.path.split("/").map(encodeURIComponent).join("/"), {
+  const r = await fetch(API + enc(f.path), {
     method: "DELETE", headers: hdr(),
     body: JSON.stringify({ message: `Delete ${f.name}`, sha: f.sha, branch: BRANCH })
   });
-  status(r.ok ? "Deleted." : "Delete failed.");
+  status(r.ok ? "Deleted." : "Delete failed (check your token).");
   load(folder);
 }
 
+// ---------- links (stored in links.json) ----------
+const utf8ToB64 = s => btoa(String.fromCharCode(...new TextEncoder().encode(s)));
+const b64ToUtf8 = b => new TextDecoder().decode(Uint8Array.from(atob(b.replace(/\n/g, "")), c => c.charCodeAt(0)));
+
+async function getLinks() {
+  const r = await fetch(`${API}links.json?ref=${BRANCH}&t=${Date.now()}`, { headers: hdr() });
+  if (r.status === 404) return { list: [], sha: undefined };
+  if (!r.ok) throw new Error(r.status);
+  const j = await r.json();
+  let list = [];
+  try { list = JSON.parse(b64ToUtf8(j.content)); } catch {}
+  return { list: Array.isArray(list) ? list : [], sha: j.sha };
+}
+
+async function saveLinks(list, sha, msg) {
+  const r = await fetch(API + "links.json", {
+    method: "PUT", headers: hdr(),
+    body: JSON.stringify({ message: msg, content: utf8ToB64(JSON.stringify(list, null, 2)), branch: BRANCH, ...(sha ? { sha } : {}) })
+  });
+  if (!r.ok) throw new Error((await r.json()).message || r.status);
+}
+
+async function loadLinks() {
+  const box = $("#list-links");
+  try {
+    const { list } = await getLinks();
+    if (!list.length) { box.className = "note"; box.textContent = "No links yet."; return; }
+    box.className = ""; box.innerHTML = "";
+    list.forEach((l, i) => {
+      const row = document.createElement("div"); row.className = "row";
+      const a = document.createElement("a"); a.className = "file";
+      a.href = l.url; a.target = "_blank"; a.rel = "noopener noreferrer";
+      a.textContent = l.name;
+      row.append(a);
+      if (token()) {
+        const d = document.createElement("button"); d.className = "del"; d.textContent = "✕"; d.title = "Delete";
+        d.onclick = () => removeLink(i, l);
+        row.append(d);
+      }
+      box.append(row);
+    });
+  } catch (e) { box.className = "note"; box.textContent = "Couldn't load links. Try again in a bit."; }
+}
+
+async function addLink() {
+  if (!needToken()) return;
+  let raw = $("#link-url").value.trim();
+  if (!raw) return;
+  if (!/^https?:\/\//i.test(raw)) raw = "https://" + raw;
+  let u;
+  try { u = new URL(raw); if (!/^https?:$/.test(u.protocol)) throw 0; } catch { status("That doesn't look like a valid link."); return; }
+  const name = $("#link-name").value.trim() || u.hostname.replace(/^www\./, "") + (u.pathname.length > 1 ? u.pathname.slice(0, 30) : "");
+  status("Saving link…");
+  try {
+    const { list, sha } = await getLinks();
+    list.push({ name, url: u.href });
+    await saveLinks(list, sha, `Add link ${name}`);
+    $("#link-url").value = ""; $("#link-name").value = "";
+    status("Link saved.");
+  } catch (e) { status(`Failed (${e.message})`); }
+  loadLinks();
+}
+
+async function removeLink(i, l) {
+  if (!needToken()) return;
+  if (!confirm(`Delete link "${l.name}"?`)) return;
+  try {
+    const { list, sha } = await getLinks();
+    const idx = list.findIndex(x => x.url === l.url && x.name === l.name);
+    if (idx >= 0) list.splice(idx, 1);
+    await saveLinks(list, sha, `Remove link ${l.name}`);
+    status("Link deleted.");
+  } catch (e) { status(`Failed (${e.message})`); }
+  loadLinks();
+}
+
+// ---------- token / mode ----------
 function setToken() {
   const t = prompt("Paste your GitHub fine-grained token (this repo only, Contents: read & write). It's stored only in this browser.", token());
   if (t !== null) { try { localStorage.setItem("ahh_token", t.trim()); } catch {} }
+  refreshMode(); reloadAll();
 }
 $("#tok").onclick = setToken;
+$("#off").onclick = () => { try { localStorage.removeItem("ahh_token"); } catch {} refreshMode(); reloadAll(); status("Locked on this device."); };
+$("#link-add").onclick = addLink;
 
 let target = "docs";
 document.querySelectorAll(".drop").forEach(z => {
@@ -119,7 +228,8 @@ document.querySelectorAll(".drop").forEach(z => {
 });
 $("#picker").onchange = e => { upload(target, [...e.target.files]); e.target.value = ""; };
 
-load("docs"); load("slides");
+function reloadAll() { load("docs"); load("slides"); loadLinks(); }
+refreshMode(); reloadAll();
 </script>
 </body>
 </html>
